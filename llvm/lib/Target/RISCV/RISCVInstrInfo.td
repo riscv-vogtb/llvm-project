@@ -2396,6 +2396,7 @@ include "RISCVInstrInfoXMips.td"
 include "RISCVInstrInfoXRivos.td"
 include "RISCVInstrInfoXAndes.td"
 include "RISCVInstrInfoXSpacemiT.td"
+include "RISCVInstrInfoCustom.td"
 
 //===----------------------------------------------------------------------===//
 // Global ISel
