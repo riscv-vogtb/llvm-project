@@ -24,6 +24,10 @@
 // Instructions
 //===----------------------------------------------------------------------===//
 
+// Fuer alle drei Instruktionen unten: mayLoad/mayStore beschreiben den
+// gast Speicher. Der Shadow liegt ausserhalb des Gast-Adressraums,
+// also ist beides 0. hasSideEffects stellt Schutz vor Umsortieren sicher.
+
 def MPOISON : RVInstR<0b0000000, 0b000, OPC_CUSTOM_0,
                       (outs), (ins GPR:$rs1, GPR:$rs2),
                       "mpoison", "$rs1, $rs2"> {

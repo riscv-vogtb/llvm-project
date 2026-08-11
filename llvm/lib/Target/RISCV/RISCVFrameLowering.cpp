@@ -24,6 +24,7 @@
 #include "llvm/CodeGen/RegisterScavenging.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/MC/MCDwarf.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/LEB128.h"
 
 #include <algorithm>
@@ -31,6 +32,12 @@
 #define DEBUG_TYPE "riscv-frame"
 
 using namespace llvm;
+
+static cl::opt<bool> EnableStackPoison(
+    "riscv-stack-poison", cl::Hidden, cl::init(false),
+    cl::desc("Poison the local variable area of each stack frame on function "
+             "entry using the custom MPOISON instruction, so that a simulator "
+             "can detect reads from stack slots that were never written"));
 
 static Align getABIStackAlignment(RISCVABI::ABI ABI) {
   if (ABI == RISCVABI::ABI_ILP32E)
@@ -98,6 +105,70 @@ static const std::pair<MCPhysReg, int8_t> FixedCSRFIQCIInterruptMap[] = {
 /// Returns true if DWARF CFI instructions ("frame moves") should be emitted.
 static bool needsDwarfCFI(const MachineFunction &MF) {
   return MF.needsFrameMoves();
+}
+
+/// Returns true if a single MPOISON at the end of the prologue can mark the
+/// scalar local area of MF as uninitialized.
+///
+/// MPOISON needs a base register and a constant offset. If the frame layout
+/// does not give these, skip the frame. This loses coverage, but it never
+/// causes a false positive.
+static bool shouldPoisonStackFrame(const MachineFunction &MF) {
+  const auto *RVFI = MF.getInfo<RISCVMachineFunctionInfo>();
+  const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
+  const TargetFrameLowering *TFI = MF.getSubtarget().getFrameLowering();
+
+  // Preemptible SiFive CLIC handlers spill mcause/mepc into the local area
+  // before the insertion point. A poison after that makes the reload in the
+  // epilogue fault.
+  if (RVFI->isSiFivePreemptibleInterrupt(MF))
+    return false;
+
+  // With RVV, SP moves by a runtime amount. Then only FP gives a constant
+  // offset to the locals. Realignment opens a second run-time gap and breaks
+  // the FP path too.
+  if (RVFI->getRVVStackSize() &&
+      (!TFI->hasFP(MF) || TRI->hasStackRealignment(MF)))
+    return false;
+
+  return true;
+}
+
+/// Emits "mpoison BaseReg + BaseOffset, NumBytes" to mark that range as
+/// uninitialized.
+///
+/// The range goes up from the base, because the stack grows down and the base
+/// is thus its lowest address. The caller must set BaseReg to its final value
+/// first.
+static void emitStackPoison(MachineFunction &MF, MachineBasicBlock &MBB,
+                            MachineBasicBlock::iterator MBBI,
+                            const DebugLoc &DL, Register BaseReg,
+                            int64_t BaseOffset, uint64_t NumBytes) {
+  const auto &STI = MF.getSubtarget<RISCVSubtarget>();
+  const RISCVInstrInfo *TII = STI.getInstrInfo();
+  MachineRegisterInfo &MRI = MF.getRegInfo();
+
+  // The model reads the length as unsigned. A negative value would poison the
+  // full shadow memory.
+  assert(NumBytes != 0 && isUInt<32>(NumBytes) && "implausible poison length");
+
+  // Use virtual registers, because the callee-saved spills do not make all
+  // scratch registers free here. PEI resolves them in scavengeFrameVirtualRegs.
+  Register AddrReg = BaseReg;
+  if (BaseOffset) {
+    AddrReg = MRI.createVirtualRegister(&RISCV::GPRRegClass);
+    STI.getRegisterInfo()->adjustReg(MBB, MBBI, DL, AddrReg, BaseReg,
+                                     StackOffset::getFixed(BaseOffset),
+                                     MachineInstr::FrameSetup, std::nullopt);
+  }
+
+  Register LenReg = MRI.createVirtualRegister(&RISCV::GPRRegClass);
+  TII->movImm(MBB, MBBI, DL, LenReg, NumBytes, MachineInstr::FrameSetup);
+
+  BuildMI(MBB, MBBI, DL, TII->get(RISCV::MPOISON))
+      .addReg(AddrReg, AddrReg == BaseReg ? 0 : RegState::Kill)
+      .addReg(LenReg, RegState::Kill)
+      .setMIFlag(MachineInstr::FrameSetup);
 }
 
 // For now we use x3, a.k.a gp, as pointer to shadow call stack.
@@ -1187,6 +1258,53 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
             .addImm(0)
             .setMIFlag(MachineInstr::FrameSetup);
       }
+    }
+  }
+
+  // Mark the scalar (non vector) local area as uninitialized. This must be the
+  // last step of the prologue. Only here is the base register final, and only
+  // here are the callee-saved spills done and thus outside of the range.
+  //
+  // The frame layout, from high to low addresses:
+  //
+  //   | varargs save area      |  RVFI.getVarArgsSaveSize()
+  //   | callee-saved registers |  RVFI.getCalleeSavedStackSize()
+  //   | (realignment gap)      |  not in MFI.getStackSize()
+  //   | scalar local variables |  <- poisoned
+  //   | outgoing call args     |  <- poisoned
+  //   | (RVV objects)          |  not in MFI.getStackSize()
+  //   | (variable sized objects)| allocated later, in the function body
+  //                              <- SP
+  //
+  // The prologue always writes the two top areas before a read of them occurs.
+  // Their exclusion thus loses no coverage. The one range also covers a split
+  // SP adjustment: the locals stay contiguous above the final SP.
+  if (EnableStackPoison && shouldPoisonStackFrame(MF)) {
+    assert(MFI.getStackSize() >=
+               RVFI->getCalleeSavedStackSize() + RVFI->getVarArgsSaveSize() &&
+           "callee-saved and varargs areas must fit in the frame");
+    uint64_t PoisonSize = MFI.getStackSize() - RVFI->getCalleeSavedStackSize() -
+                          RVFI->getVarArgsSaveSize();
+    if (PoisonSize) {
+      // SP is the correct base, except for RVV. The realignment ANDI above ran
+      // already, and its gap is not in getStackSize(). The locals thus start at
+      // the realigned SP. Variable sized objects come later and stay below SP.
+      Register BaseReg = SPReg;
+      int64_t BaseOffset = 0;
+      if (RVFI->getRVVStackSize()) {
+        // The scalable section lies between SP and the locals, and its size is
+        // a run-time value. shouldPoisonStackFrame makes sure that an FP exists
+        // and that there is no realignment. The locals thus start at a constant
+        // offset below FP. The same two conditions keep getRVVPadding() at 0
+        // (see determineFrameLayout), thus no unknown padding is in the range.
+        // The assert catches a later change to that rule, which would silently
+        // shift the range.
+        assert(RVFI->getRVVPadding() == 0 &&
+               "unexpected RVV padding below the locals");
+        BaseReg = FPReg;
+        BaseOffset = -(int64_t)(RVFI->getCalleeSavedStackSize() + PoisonSize);
+      }
+      emitStackPoison(MF, MBB, MBBI, DL, BaseReg, BaseOffset, PoisonSize);
     }
   }
 }
